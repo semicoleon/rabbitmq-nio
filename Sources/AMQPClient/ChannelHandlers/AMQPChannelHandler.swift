@@ -15,6 +15,7 @@ import AMQPProtocol
 import Collections
 import NIOConcurrencyHelpers
 import NIOCore
+import Logging
 
 internal final class AMQPChannelHandler: Sendable {
     public typealias Listener<Value> = @Sendable (Result<Value, Error>) -> Void
@@ -159,26 +160,40 @@ internal final class AMQPChannelHandler: Sendable {
 }
 
 extension AMQPChannelHandler {
-    func sendNoWait(payload: Frame.Payload) throws {
+    func log<T>(promise: EventLoopPromise<T>, method: Frame.Method, _ logger: Logger, _ additionalMessage: () -> String) {
+        let id = method.identifier
+
+        logger.debug("Sending \(id)\(additionalMessage())")
+        promise.futureResult.whenFailure { error in
+            logger.error("Failed to send \(id): \(error)")
+        }
+    }
+
+    func sendNoWait(method: Frame.Method, _ logger: Logger, _ additionalMessage: @autoclosure () -> String = "") throws {
         guard isOpen else { throw AMQPConnectionError.channelClosed() }
 
-        let frame = Frame(channelID: channelID, payload: payload)
+        let frame = Frame(channelID: channelID, payload: .method(method))
+        let promise = eventLoop.makePromise(of: Void.self)
+
+        self.log(promise: promise, method: method, logger, additionalMessage)
         parent.write(
             .frame(frame),
             responsePromise: nil,
-            writePromise: nil
+            writePromise: promise
         )
     }
 
-    func send(payload: Frame.Payload) -> EventLoopFuture<AMQPResponse> {
+    func send(method: Frame.Method, _ logger: Logger, _ additionalMessage: @autoclosure () -> String = "") -> EventLoopFuture<AMQPResponse> {
         guard isOpen else { return eventLoop.makeFailedFuture(AMQPConnectionError.channelClosed()) }
 
-        let frame = Frame(channelID: channelID, payload: payload)
+        let frame = Frame(channelID: channelID, payload: .method(method))
 
         let responsePromise = eventLoop.makePromise(of: AMQPResponse.self)
         let writePromise = eventLoop.makePromise(of: Void.self)
 
         writePromise.futureResult.whenFailure { responsePromise.fail($0) }
+
+        self.log(promise: responsePromise, method: method, logger, additionalMessage)
         parent.write(
             .frame(frame),
             responsePromise: responsePromise,
@@ -188,12 +203,13 @@ extension AMQPChannelHandler {
         return responsePromise.futureResult
     }
 
-    func send(payload: Frame.Payload) -> EventLoopFuture<Void> {
+    func send(method: Frame.Method, _ logger: Logger, _ additionalMessage: @autoclosure () -> String = "") -> EventLoopFuture<Void> {
         guard isOpen else { return eventLoop.makeFailedFuture(AMQPConnectionError.channelClosed()) }
 
-        let frame = Frame(channelID: channelID, payload: payload)
+        let frame = Frame(channelID: channelID, payload: .method(method))
         let promise = eventLoop.makePromise(of: Void.self)
 
+        self.log(promise: promise, method: method, logger, additionalMessage)
         parent.write(
             .frame(frame),
             responsePromise: nil,
@@ -202,12 +218,30 @@ extension AMQPChannelHandler {
         return promise.futureResult
     }
 
-    func send(payloads: [Frame.Payload]) -> EventLoopFuture<Void> {
+    func send(
+        method: Frame.Method, header: Frame.Header, body: ByteBuffer, frameMax: Int,
+        _ logger: Logger, _ additionalMessage: @autoclosure () -> String = ""
+    ) -> EventLoopFuture<Void> {
         guard isOpen else { return eventLoop.makeFailedFuture(AMQPConnectionError.channelClosed()) }
+
+        var payloads = [Frame.Payload.method(method), .header(header)]
+
+        if body.readableBytes <= frameMax {
+            payloads.append(.body(body))
+        } else {
+            var body = body
+
+            while body.readableBytes > 0 {
+                // slice is always valid
+                let slice = body.readSlice(length: min(frameMax, body.readableBytes))!
+                payloads.append(Frame.Payload.body(slice))
+            }
+        }
 
         let frames = payloads.map { Frame(channelID: self.channelID, payload: $0) }
         let promise = eventLoop.makePromise(of: Void.self)
 
+        self.log(promise: promise, method: method, logger, additionalMessage)
         parent.write(
             .bulk(frames),
             responsePromise: nil,

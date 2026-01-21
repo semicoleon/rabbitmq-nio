@@ -14,6 +14,7 @@
 import AMQPProtocol
 import Atomics
 import NIOCore
+import Logging
 
 public final class AMQPChannel: Sendable {
     public let ID: Frame.ChannelID
@@ -27,6 +28,8 @@ public final class AMQPChannel: Sendable {
     }
 
     typealias ChannelHandler = AMQPChannelHandler
+
+    private let logger: Logger
     private let channel: AMQPChannelHandler
 
     private let isConfirmMode = ManagedAtomic(false)
@@ -34,11 +37,12 @@ public final class AMQPChannel: Sendable {
     private let deliveryTag = ManagedAtomic(UInt64(1))
     private let frameMax: Int
 
-    init(channelID: Frame.ChannelID, eventLoop: EventLoop, channel: AMQPChannelHandler, frameMax: UInt32) {
+    init(channelID: Frame.ChannelID, eventLoop: EventLoop, channel: AMQPChannelHandler, frameMax: UInt32, logger: Logger) {
         ID = channelID
         self.eventLoop = eventLoop
         self.channel = channel
         self.frameMax = Int(frameMax)
+        self.logger = logger
     }
 
     /// Close the channel
@@ -49,8 +53,13 @@ public final class AMQPChannel: Sendable {
     @discardableResult
     @available(*, deprecated, message: "EventLoopFuture based public API will be removed in first stable release, please use Async API")
     public func close(reason: String = "", code: UInt16 = 200) -> EventLoopFuture<Void> {
-        return channel.send(payload: .method(.channel(.close(.init(replyCode: code, replyText: reason, classID: 0, methodID: 0)))))
+        return channel
+            .send(
+                method: .channel(.close(.init(replyCode: code, replyText: reason, classID: 0, methodID: 0))),
+                logger
+            )
             .flatMapThrowing { response in
+                self.logger.debug("Close succeeded")
                 guard case let .channel(channel) = response, case .closed = channel else {
                     throw AMQPConnectionError.invalidResponse(response)
                 }
@@ -90,27 +99,21 @@ public final class AMQPChannel: Sendable {
         let classID = basic.kind.rawValue
         let publish = Frame.Payload.method(basic)
 
-        let header = Frame.Payload.header(.init(classID: classID, weight: 0, bodySize: UInt64(body.readableBytes), properties: properties))
+        let header = Frame.Header.init(classID: classID, weight: 0, bodySize: UInt64(body.readableBytes), properties: properties)
 
-        var payloads: [Frame.Payload]
-
-        if body.readableBytes <= frameMax {
-            payloads = [publish, header, .body(body)]
-        } else {
-            payloads = [publish, header]
-            var body = body
-
-            while body.readableBytes > 0 {
-                // slice is always valid
-                let slice = body.readSlice(length: min(frameMax, body.readableBytes))!
-                payloads.append(Frame.Payload.body(slice))
-            }
-        }
-
-        let result: EventLoopFuture<Void> = channel.send(payloads: payloads)
-        return result.map {
+        return channel
+            .send(
+                method: basic,
+                header: header,
+                body: body,
+                frameMax: frameMax,
+                logger,
+                " on \(exchange) with \(routingKey): \(body.readableBytes) bytes"
+            )
+            .map {
             if self.isConfirmMode.load(ordering: .relaxed) {
                 let count = self.deliveryTag.loadThenWrappingIncrement(ordering: .sequentiallyConsistent)
+                self.logger.debug("deliveryTag for basic.publish is \(count)")
                 return .init(deliveryTag: count)
             } else {
                 return .init(deliveryTag: 0)
@@ -125,13 +128,15 @@ public final class AMQPChannel: Sendable {
     /// - Returns: EventLoopFuture with optional message when queue is not empty.
     @available(*, deprecated, message: "EventLoopFuture based public API will be removed in first stable release, please use Async API")
     public func basicGet(queue: String, noAck: Bool = false) -> EventLoopFuture<AMQPResponse.Channel.Message.Get?> {
-        return channel.send(payload: .method(.basic(.get(.init(reserved1: 0, queue: queue, noAck: noAck)))))
-            .flatMapThrowing { response in
-                guard case let .channel(channel) = response, case let .message(message) = channel, case let .get(get) = message else {
-                    throw AMQPConnectionError.invalidResponse(response)
-                }
-                return get
+        return channel.send(
+            method: .basic(.get(.init(reserved1: 0, queue: queue, noAck: noAck))),
+            logger
+        ).flatMapThrowing { response in
+            guard case let .channel(channel) = response, case let .message(message) = channel, case let .get(get) = message else {
+                throw AMQPConnectionError.invalidResponse(response)
             }
+            return get
+        }
     }
 
     /// Consume messages from a queue by sending them to registered consume listeners.
@@ -168,20 +173,27 @@ public final class AMQPChannel: Sendable {
         exclusive: Bool = false,
         args arguments: Table = Table()
     ) -> EventLoopFuture<AMQPResponse.Channel.Basic.ConsumeOk> {
-        return channel.send(payload: .method(.basic(.consume(.init(reserved1: 0,
-                                                                   queue: queue,
-                                                                   consumerTag: consumerTag,
-                                                                   noLocal: false,
-                                                                   noAck: noAck,
-                                                                   exclusive: exclusive,
-                                                                   noWait: false,
-                                                                   arguments: arguments)))))
-            .flatMapThrowing { response in
-                guard case let .channel(channel) = response, case let .basic(basic) = channel, case let .consumeOk(consumeOk) = basic else {
-                    throw AMQPConnectionError.invalidResponse(response)
-                }
-                return consumeOk
+        return channel.send(method:
+                .basic(.consume(.init(
+                    reserved1: 0,
+                    queue: queue,
+                    consumerTag: consumerTag,
+                    noLocal: false,
+                    noAck: noAck,
+                    exclusive: exclusive,
+                    noWait: false,
+                    arguments: arguments
+                ))),
+                logger,
+                " \(consumerTag)"
+        ).flatMapThrowing { response in
+            guard case let .channel(channel) = response, case let .basic(basic) = channel, case let .consumeOk(consumeOk) = basic else {
+                throw AMQPConnectionError.invalidResponse(response)
             }
+            self.logger.debug("Consumer tag for basic.consume is \(consumeOk.consumerTag)")
+
+            return consumeOk
+        }
     }
 
     /// Cancel sending messages from server to consumer.
@@ -195,25 +207,37 @@ public final class AMQPChannel: Sendable {
         do {
             found = try channel.existsConsumeListener(named: consumerTag)
         } catch {
+            logger.error("Failed to cancel consumer: \(error)")
             return eventLoop.makeFailedFuture(error)
         }
 
-        guard found else { return eventLoop.makeFailedFuture(AMQPConnectionError.consumerAlreadyCancelled) }
+        guard found else {
+            logger.error("Attempted to cancel unknown consumer \(consumerTag)")
+            return eventLoop.makeFailedFuture(AMQPConnectionError.consumerAlreadyCancelled)
+        }
 
-        return channel.send(payload: .method(.basic(.cancel(.init(consumerTag: consumerTag, noWait: false)))))
-            .flatMapThrowing { response in
-                guard case let .channel(channel) = response, case let .basic(basic) = channel, case .canceled = basic else {
-                    throw AMQPConnectionError.invalidResponse(response)
-                }
-
-                return ()
+        return channel.send(
+            method: .basic(.cancel(.init(consumerTag: consumerTag, noWait: false))),
+            logger,
+            " \(consumerTag)"
+        ).flatMapThrowing { response in
+            guard case let .channel(channel) = response, case let .basic(basic) = channel, case .canceled = basic else {
+                throw AMQPConnectionError.invalidResponse(response)
             }
+
+            return ()
+        }
     }
 
     func basicCancelNoWait(consumerTag: String) throws {
-        guard try channel.existsConsumeListener(named: consumerTag) else { throw AMQPConnectionError.consumerAlreadyCancelled }
+        do {
+            guard try channel.existsConsumeListener(named: consumerTag) else { throw AMQPConnectionError.consumerAlreadyCancelled }
 
-        try channel.sendNoWait(payload: .method(.basic(.cancel(.init(consumerTag: consumerTag, noWait: true)))))
+            try channel.sendNoWait(method: .basic(.cancel(.init(consumerTag: consumerTag, noWait: true))), logger, " no-wait")
+        } catch {
+            logger.error("Failed to cancel consumer: \(error)")
+            throw error
+        }
     }
 
     /// Acknowledge a message.
@@ -223,7 +247,11 @@ public final class AMQPChannel: Sendable {
     /// - Returns: EventLoopFuture that will be resolved when ack is sent.
     @available(*, deprecated, message: "EventLoopFuture based public API will be removed in first stable release, please use Async API")
     public func basicAck(deliveryTag: UInt64, multiple: Bool = false) -> EventLoopFuture<Void> {
-        return channel.send(payload: .method(.basic(.ack(deliveryTag: deliveryTag, multiple: multiple))))
+        return channel.send(
+            method: .basic(.ack(deliveryTag: deliveryTag, multiple: multiple)),
+            logger,
+            " \(deliveryTag)\(multiple ? " multiple" : "")"
+        )
     }
 
     /// Acknowledge a message.
@@ -244,7 +272,11 @@ public final class AMQPChannel: Sendable {
     /// - Returns: EventLoopFuture that will be resolved when nack is sent.
     @available(*, deprecated, message: "EventLoopFuture based public API will be removed in first stable release, please use Async API")
     public func basicNack(deliveryTag: UInt64, multiple: Bool = false, requeue: Bool = false) -> EventLoopFuture<Void> {
-        return channel.send(payload: .method(.basic(.nack(.init(deliveryTag: deliveryTag, multiple: multiple, requeue: requeue)))))
+        return channel.send(
+            method: .basic(.nack(.init(deliveryTag: deliveryTag, multiple: multiple, requeue: requeue))),
+            logger,
+            " \(deliveryTag)\(multiple ? " multiple" : "")\(requeue ? " requeue" : "")"
+        )
     }
 
     /// Reject a message.
@@ -265,7 +297,11 @@ public final class AMQPChannel: Sendable {
     /// - Returns: EventLoopFuture that will be resolved when reject is sent.
     @available(*, deprecated, message: "EventLoopFuture based public API will be removed in first stable release, please use Async API")
     public func basicReject(deliveryTag: UInt64, requeue: Bool = false) -> EventLoopFuture<Void> {
-        return channel.send(payload: .method(.basic(.reject(deliveryTag: deliveryTag, requeue: requeue))))
+        return channel.send(
+            method: .basic(.reject(deliveryTag: deliveryTag, requeue: requeue)),
+            logger,
+            " \(deliveryTag)\(requeue ? " requeue" : "")"
+        )
     }
 
     /// Reject a message.
@@ -285,7 +321,7 @@ public final class AMQPChannel: Sendable {
     /// - Returns: EventLoopFuture waiting for recover response.
     @available(*, deprecated, message: "EventLoopFuture based public API will be removed in first stable release, please use Async API")
     public func basicRecover(requeue: Bool) -> EventLoopFuture<Void> {
-        return channel.send(payload: .method(.basic(.recover(requeue: requeue))))
+        return channel.send(method: .basic(.recover(requeue: requeue)), logger, "\(requeue ? " requeue" : "")")
             .flatMapThrowing { response in
                 guard case let .channel(channel) = response, case let .basic(basic) = channel, case .recovered = basic else {
                     throw AMQPConnectionError.invalidResponse(response)
@@ -302,14 +338,18 @@ public final class AMQPChannel: Sendable {
     /// - Returns: EventLoopFuture waiting for qos response.
     @available(*, deprecated, message: "EventLoopFuture based public API will be removed in first stable release, please use Async API")
     public func basicQos(count: UInt16, global: Bool = false) -> EventLoopFuture<Void> {
-        return channel.send(payload: .method(.basic(.qos(prefetchSize: 0, prefetchCount: count, global: global))))
-            .flatMapThrowing { response in
-                guard case let .channel(channel) = response, case let .basic(basic) = channel, case .qosOk = basic else {
-                    throw AMQPConnectionError.invalidResponse(response)
-                }
-
-                return ()
+        return channel.send(
+            method: .basic(.qos(prefetchSize: 0, prefetchCount: count, global: global)),
+            logger,
+            " \(count)\(global ? " global" : "")"
+        )
+        .flatMapThrowing { response in
+            guard case let .channel(channel) = response, case let .basic(basic) = channel, case .qosOk = basic else {
+                throw AMQPConnectionError.invalidResponse(response)
             }
+
+            return ()
+        }
     }
 
     /// Send a flow message to broker to start or stop sending message to consumers.
@@ -320,7 +360,7 @@ public final class AMQPChannel: Sendable {
     @discardableResult
     @available(*, deprecated, message: "EventLoopFuture based public API will be removed in first stable release, please use Async API")
     public func flow(active: Bool) -> EventLoopFuture<AMQPResponse.Channel.Flowed> {
-        return channel.send(payload: .method(.channel(.flow(active: active))))
+        return channel.send(method: .channel(.flow(active: active)), logger, " \(active)")
             .flatMapThrowing { response in
                 guard case let .channel(channel) = response, case let .flowed(flowed) = channel else {
                     throw AMQPConnectionError.invalidResponse(response)
@@ -349,20 +389,26 @@ public final class AMQPChannel: Sendable {
         autoDelete: Bool = false,
         args arguments: Table = Table()
     ) -> EventLoopFuture<AMQPResponse.Channel.Queue.Declared> {
-        return channel.send(payload: .method(.queue(.declare(.init(reserved1: 0,
-                                                                   queueName: name,
-                                                                   passive: passive,
-                                                                   durable: durable,
-                                                                   exclusive: exclusive,
-                                                                   autoDelete: autoDelete,
-                                                                   noWait: false,
-                                                                   arguments: arguments)))))
-            .flatMapThrowing { response in
-                guard case let .channel(channel) = response, case let .queue(queue) = channel, case let .declared(declared) = queue else {
-                    throw AMQPConnectionError.invalidResponse(response)
-                }
-                return declared
+        return channel.send(
+            method: .queue(.declare(.init(
+                reserved1: 0,
+                queueName: name,
+                passive: passive,
+                durable: durable,
+                exclusive: exclusive,
+                autoDelete: autoDelete,
+                noWait: false,
+                arguments: arguments
+            ))),
+            logger,
+            " \(name)"
+        )
+        .flatMapThrowing { response in
+            guard case let .channel(channel) = response, case let .queue(queue) = channel, case let .declared(declared) = queue else {
+                throw AMQPConnectionError.invalidResponse(response)
             }
+            return declared
+        }
     }
 
     /// Delete a queue.
@@ -374,13 +420,17 @@ public final class AMQPChannel: Sendable {
     @discardableResult
     @available(*, deprecated, message: "EventLoopFuture based public API will be removed in first stable release, please use Async API")
     public func queueDelete(name: String, ifUnused: Bool = false, ifEmpty: Bool = false) -> EventLoopFuture<AMQPResponse.Channel.Queue.Deleted> {
-        return channel.send(payload: .method(.queue(.delete(.init(reserved1: 0, queueName: name, ifUnused: ifUnused, ifEmpty: ifEmpty, noWait: false)))))
-            .flatMapThrowing { response in
-                guard case let .channel(channel) = response, case let .queue(queue) = channel, case let .deleted(deleted) = queue else {
-                    throw AMQPConnectionError.invalidResponse(response)
-                }
-                return deleted
+        return channel.send(
+            method: .queue(.delete(.init(reserved1: 0, queueName: name, ifUnused: ifUnused, ifEmpty: ifEmpty, noWait: false))),
+            logger,
+            " \(name)"
+        )
+        .flatMapThrowing { response in
+            guard case let .channel(channel) = response, case let .queue(queue) = channel, case let .deleted(deleted) = queue else {
+                throw AMQPConnectionError.invalidResponse(response)
             }
+            return deleted
+        }
     }
 
     /// Delete all message from a queue.
@@ -390,7 +440,7 @@ public final class AMQPChannel: Sendable {
     @discardableResult
     @available(*, deprecated, message: "EventLoopFuture based public API will be removed in first stable release, please use Async API")
     public func queuePurge(name: String) -> EventLoopFuture<AMQPResponse.Channel.Queue.Purged> {
-        return channel.send(payload: .method(.queue(.purge(.init(reserved1: 0, queueName: name, noWait: false)))))
+        return channel.send(method: .queue(.purge(.init(reserved1: 0, queueName: name, noWait: false))), logger, " \(name)")
             .flatMapThrowing { response in
                 guard case let .channel(channel) = response, case let .queue(queue) = channel, case let .purged(purged) = queue else {
                     throw AMQPConnectionError.invalidResponse(response)
@@ -408,18 +458,24 @@ public final class AMQPChannel: Sendable {
     /// - Returns: EventLoopFuture waiting for bind response.
     @available(*, deprecated, message: "EventLoopFuture based public API will be removed in first stable release, please use Async API")
     public func queueBind(queue: String, exchange: String, routingKey: String = "", args arguments: Table = Table()) -> EventLoopFuture<Void> {
-        return channel.send(payload: .method(.queue(.bind(.init(reserved1: 0,
-                                                                queueName: queue,
-                                                                exchangeName: exchange,
-                                                                routingKey: routingKey,
-                                                                noWait: false,
-                                                                arguments: arguments)))))
-            .flatMapThrowing { response in
-                guard case let .channel(channel) = response, case let .queue(queue) = channel, case .binded = queue else {
-                    throw AMQPConnectionError.invalidResponse(response)
-                }
-                return ()
+        return channel.send(
+            method: .queue(.bind(.init(
+                reserved1: 0,
+                queueName: queue,
+                exchangeName: exchange,
+                routingKey: routingKey,
+                noWait: false,
+                arguments: arguments
+            ))),
+            logger,
+            " \(queue) to \(exchange) with \(routingKey)"
+        )
+        .flatMapThrowing { response in
+            guard case let .channel(channel) = response, case let .queue(queue) = channel, case .binded = queue else {
+                throw AMQPConnectionError.invalidResponse(response)
             }
+            return ()
+        }
     }
 
     /// Unbind a queue from an exchange.
@@ -431,17 +487,23 @@ public final class AMQPChannel: Sendable {
     /// - Returns: EventLoopFuturewaiting for bind response unbind response.
     @available(*, deprecated, message: "EventLoopFuture based public API will be removed in first stable release, please use Async API")
     public func queueUnbind(queue: String, exchange: String, routingKey: String = "", args arguments: Table = Table()) -> EventLoopFuture<Void> {
-        return channel.send(payload: .method(.queue(.unbind(.init(reserved1: 0,
-                                                                  queueName: queue,
-                                                                  exchangeName: exchange,
-                                                                  routingKey: routingKey,
-                                                                  arguments: arguments)))))
-            .flatMapThrowing { response in
-                guard case let .channel(channel) = response, case let .queue(queue) = channel, case .unbinded = queue else {
-                    throw AMQPConnectionError.invalidResponse(response)
-                }
-                return ()
+        return channel.send(
+            method: .queue(.unbind(.init(
+                reserved1: 0,
+                queueName: queue,
+                exchangeName: exchange,
+                routingKey: routingKey,
+                arguments: arguments
+            ))),
+            logger,
+            " \(queue) from \(exchange) with \(routingKey)"
+        )
+        .flatMapThrowing { response in
+            guard case let .channel(channel) = response, case let .queue(queue) = channel, case .unbinded = queue else {
+                throw AMQPConnectionError.invalidResponse(response)
             }
+            return ()
+        }
     }
 
     /// Declare an exchange.
@@ -463,21 +525,27 @@ public final class AMQPChannel: Sendable {
         internal: Bool = false,
         args arguments: Table = Table()
     ) -> EventLoopFuture<Void> {
-        return channel.send(payload: .method(.exchange(.declare(.init(reserved1: 0,
-                                                                      exchangeName: name,
-                                                                      exchangeType: type,
-                                                                      passive: passive,
-                                                                      durable: durable,
-                                                                      autoDelete: autoDelete,
-                                                                      internal: `internal`,
-                                                                      noWait: false,
-                                                                      arguments: arguments)))))
-            .flatMapThrowing { response in
-                guard case let .channel(channel) = response, case let .exchange(exchange) = channel, case .declared = exchange else {
-                    throw AMQPConnectionError.invalidResponse(response)
-                }
-                return ()
+        return channel.send(
+            method: .exchange(.declare(.init(
+                reserved1: 0,
+                exchangeName: name,
+                exchangeType: type,
+                passive: passive,
+                durable: durable,
+                autoDelete: autoDelete,
+                internal: `internal`,
+                noWait: false,
+                arguments: arguments
+            ))),
+            logger,
+            " \(name) \(type)"
+        )
+        .flatMapThrowing { response in
+            guard case let .channel(channel) = response, case let .exchange(exchange) = channel, case .declared = exchange else {
+                throw AMQPConnectionError.invalidResponse(response)
             }
+            return ()
+        }
     }
 
     /// Delete an exchange.
@@ -487,13 +555,17 @@ public final class AMQPChannel: Sendable {
     /// - Returns: EventLoopFuture waiting for delete response.
     @available(*, deprecated, message: "EventLoopFuture based public API will be removed in first stable release, please use Async API")
     public func exchangeDelete(name: String, ifUnused: Bool = false) -> EventLoopFuture<Void> {
-        return channel.send(payload: .method(.exchange(.delete(.init(reserved1: 0, exchangeName: name, ifUnused: ifUnused, noWait: false)))))
-            .flatMapThrowing { response in
-                guard case let .channel(channel) = response, case let .exchange(exchange) = channel, case .deleted = exchange else {
-                    throw AMQPConnectionError.invalidResponse(response)
-                }
-                return ()
+        return channel.send(
+            method: .exchange(.delete(.init(reserved1: 0, exchangeName: name, ifUnused: ifUnused, noWait: false))),
+            logger,
+            " \(name)"
+        )
+        .flatMapThrowing { response in
+            guard case let .channel(channel) = response, case let .exchange(exchange) = channel, case .deleted = exchange else {
+                throw AMQPConnectionError.invalidResponse(response)
             }
+            return ()
+        }
     }
 
     /// Bind an exchange to another exchange.
@@ -505,18 +577,23 @@ public final class AMQPChannel: Sendable {
     /// - Returns: EventLoopFuture waiting for bind response.
     @available(*, deprecated, message: "EventLoopFuture based public API will be removed in first stable release, please use Async API")
     public func exchangeBind(destination: String, source: String, routingKey: String, args arguments: Table = Table()) -> EventLoopFuture<Void> {
-        return channel.send(payload: .method(.exchange(.bind(.init(reserved1: 0,
-                                                                   destination: destination,
-                                                                   source: source,
-                                                                   routingKey: routingKey,
-                                                                   noWait: false,
-                                                                   arguments: arguments)))))
-            .flatMapThrowing { response in
-                guard case let .channel(channel) = response, case let .exchange(exchange) = channel, case .binded = exchange else {
-                    throw AMQPConnectionError.invalidResponse(response)
-                }
-                return ()
+        return channel.send(
+            method: .exchange(.bind(.init(
+                reserved1: 0,
+                destination: destination,
+                source: source,
+                routingKey: routingKey,
+                noWait: false,
+                arguments: arguments))),
+            logger,
+            " \(source) to \(destination) with \(routingKey)"
+        )
+        .flatMapThrowing { response in
+            guard case let .channel(channel) = response, case let .exchange(exchange) = channel, case .binded = exchange else {
+                throw AMQPConnectionError.invalidResponse(response)
             }
+            return ()
+        }
     }
 
     /// Unbind an exchange from another exchange.
@@ -528,18 +605,23 @@ public final class AMQPChannel: Sendable {
     /// - Returns: EventLoopFuture waiting for unbind response.
     @available(*, deprecated, message: "EventLoopFuture based public API will be removed in first stable release, please use Async API")
     public func exchangeUnbind(destination: String, source: String, routingKey: String, args arguments: Table = Table()) -> EventLoopFuture<Void> {
-        return channel.send(payload: .method(.exchange(.unbind(.init(reserved1: 0,
-                                                                     destination: destination,
-                                                                     source: source,
-                                                                     routingKey: routingKey,
-                                                                     noWait: false,
-                                                                     arguments: arguments)))))
-            .flatMapThrowing { response in
-                guard case let .channel(channel) = response, case let .exchange(exchange) = channel, case .unbinded = exchange else {
-                    throw AMQPConnectionError.invalidResponse(response)
-                }
-                return ()
+        return channel.send(
+            method: .exchange(.unbind(.init(
+                reserved1: 0,
+                destination: destination,
+                source: source,
+                routingKey: routingKey,
+                noWait: false,
+                arguments: arguments))),
+            logger,
+            " \(source) from \(destination) with \(routingKey)"
+        )
+        .flatMapThrowing { response in
+            guard case let .channel(channel) = response, case let .exchange(exchange) = channel, case .unbinded = exchange else {
+                throw AMQPConnectionError.invalidResponse(response)
             }
+            return ()
+        }
     }
 
     /// Set channel in publish confirm mode, each published message will be acked or nacked.
@@ -550,7 +632,7 @@ public final class AMQPChannel: Sendable {
             return eventLoop.makeSucceededFuture(())
         }
 
-        return channel.send(payload: .method(.confirm(.select(noWait: false))))
+        return channel.send(method: .confirm(.select(noWait: false)), logger)
             .flatMapThrowing { response in
                 guard case let .channel(channel) = response, case let .confirm(confirm) = channel, case .selected = confirm else {
                     throw AMQPConnectionError.invalidResponse(response)
@@ -570,7 +652,7 @@ public final class AMQPChannel: Sendable {
             return eventLoop.makeSucceededFuture(())
         }
 
-        return channel.send(payload: .method(.tx(.select)))
+        return channel.send(method: .tx(.select), logger)
             .flatMapThrowing { response in
                 guard case let .channel(channel) = response, case let .tx(tx) = channel, case .selected = tx else {
                     throw AMQPConnectionError.invalidResponse(response)
@@ -586,7 +668,7 @@ public final class AMQPChannel: Sendable {
     /// - Returns: EventLoopFuture waiting for commit response.
     @available(*, deprecated, message: "EventLoopFuture based public API will be removed in first stable release, please use Async API")
     public func txCommit() -> EventLoopFuture<Void> {
-        return channel.send(payload: .method(.tx(.commit)))
+        return channel.send(method: .tx(.commit), logger)
             .flatMapThrowing { response in
                 guard case let .channel(channel) = response, case let .tx(tx) = channel, case .committed = tx else {
                     throw AMQPConnectionError.invalidResponse(response)
@@ -599,7 +681,7 @@ public final class AMQPChannel: Sendable {
     /// - Returns: EventLoopFuture waiting for rollback response.
     @available(*, deprecated, message: "EventLoopFuture based public API will be removed in first stable release, please use Async API")
     public func txRollback() -> EventLoopFuture<Void> {
-        return channel.send(payload: .method(.tx(.rollback)))
+        return channel.send(method: .tx(.rollback), logger)
             .flatMapThrowing { response in
                 guard case let .channel(channel) = response, case let .tx(tx) = channel, case .rollbacked = tx else {
                     throw AMQPConnectionError.invalidResponse(response)

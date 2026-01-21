@@ -12,7 +12,7 @@
 //===----------------------------------------------------------------------===//
 import NIOCore
 import AMQPProtocol
-
+import Logging
 
 @available(macOS 12.0, iOS 15.0, watchOS 8.0, tvOS 15.0, *)
 public extension AMQPConnection {
@@ -21,8 +21,8 @@ public extension AMQPConnection {
     ///     - eventLoop: EventLoop on which to connect.
     ///     - config: Configuration data.
     /// - Returns: New AMQP Connection.
-    static func connect(use eventLoop: EventLoop, from config: AMQPConnectionConfiguration) async throws -> AMQPConnection {
-        return try await self.connect(use: eventLoop, from: config).get()
+    static func connect(use eventLoop: EventLoop, from config: AMQPConnectionConfiguration, logger: Logger = Logger(label: "AMPQConnection")) async throws -> AMQPConnection {
+        return try await self.connect(use: eventLoop, from: config, logger: logger).get()
     }
 
     /// Open new channel.

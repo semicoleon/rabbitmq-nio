@@ -15,6 +15,7 @@ import NIOConcurrencyHelpers
 import NIOCore
 import NIOPosix
 import NIOSSL
+import Logging
 
 public final class AMQPConnection: Sendable {
     internal enum ConnectionState {
@@ -29,6 +30,7 @@ public final class AMQPConnection: Sendable {
         return channel.isActive && state.withLockedValue { $0 == .open }
     }
 
+    private let logger: Logger
     public var closeFuture: NIOCore.EventLoopFuture<Void> { connectionHandler.channel.closeFuture }
     public var eventLoop: EventLoop { return connectionHandler.channel.eventLoop }
     private let frameMax: UInt32
@@ -39,10 +41,17 @@ public final class AMQPConnection: Sendable {
     private let state = NIOLockedValueBox(ConnectionState.open)
     private let channels: NIOLockedValueBox<AMQPChannels>
 
-    init(connectionHandler: AMQPConnectionHandler, channelMax: UInt16, frameMax: UInt32) {
+    public var channelMax: UInt16 {
+        channels.withLockedValue { $0.channelMax }
+    }
+
+    init(connectionHandler: AMQPConnectionHandler, channelMax: UInt16, frameMax: UInt32, logger: Logger) {
         self.connectionHandler = connectionHandler
         self.frameMax = frameMax
         channels = .init(AMQPChannels(channelMax: channelMax))
+        var logger = logger
+        logger[metadataKey: "connection"] = "\(ObjectIdentifier(connectionHandler.channel))"
+        self.logger = logger
     }
 
     /// Connect to broker.
@@ -51,14 +60,15 @@ public final class AMQPConnection: Sendable {
     ///     - config: Configuration data.
     /// - Returns:  EventLoopFuture with AMQP Connection.
     @available(*, deprecated, message: "EventLoopFuture based public API will be removed in first stable release, please use Async API")
-    public static func connect(use eventLoop: EventLoop, from config: AMQPConnectionConfiguration) -> EventLoopFuture<AMQPConnection> {
+    public static func connect(use eventLoop: EventLoop, from config: AMQPConnectionConfiguration, logger: Logger = Logger(label: "AMPQConnection")) -> EventLoopFuture<AMQPConnection> {
         eventLoop.flatSubmit {
-            self.boostrapChannel(use: eventLoop, from: config).flatMap { connectionHandler in
+            self.boostrapChannel(use: eventLoop, from: config, logger: logger).flatMap { connectionHandler in
                 connectionHandler.startConnection().map {
                     AMQPConnection(
                         connectionHandler: connectionHandler,
                         channelMax: $0.channelMax,
-                        frameMax: $0.frameMax
+                        frameMax: $0.frameMax,
+                        logger: logger
                     )
                 }
             }
@@ -76,18 +86,40 @@ public final class AMQPConnection: Sendable {
         let channelID = channels.withLockedValue { $0.reserveNext() }
 
         guard let channelID = channelID else {
+            logger.error("Channel IDs exhausted, can't open new channel.")
             return eventLoop.makeFailedFuture(AMQPConnectionError.tooManyOpenedChannels)
         }
 
+        let logger = {
+            var logger = self.logger
+            logger[metadataKey: "channelId"] = .stringConvertible(channelID)
+            return logger
+        }()
+
+        logger.info("Opening channel")
+
         let future = connectionHandler.openChannel(id: channelID)
 
-        future.whenFailure { _ in self.channels.withLockedValue { $0.remove(id: channelID) } }
+        future.whenFailure { error in
+            logger.error("Channel open failed: \(error)")
+            self.channels.withLockedValue { $0.remove(id: channelID) }
+        }
 
         return future.map { channel in
-            channel.closeFuture.whenComplete { _ in self.channels.withLockedValue { $0.remove(id: channelID) } }
+            channel.closeFuture.whenComplete { result in
+                logger.debug("Closing channel: \(result)")
+                self.channels.withLockedValue { $0.remove(id: channelID) }
+            }
 
-            let amqpChannel = AMQPChannel(channelID: channelID, eventLoop: self.eventLoop, channel: channel, frameMax: self.frameMax)
+            let amqpChannel = AMQPChannel(
+                channelID: channelID,
+                eventLoop: self.eventLoop,
+                channel: channel,
+                frameMax: self.frameMax,
+                logger: logger
+            )
             self.channels.withLockedValue { $0.add(channel: amqpChannel) }
+            logger.debug("Channel opened successfully")
             return amqpChannel
         }
     }
@@ -110,17 +142,22 @@ public final class AMQPConnection: Sendable {
 
         guard shouldClose else { return closeFuture }
 
+        logger.info("Closing connection")
         let result = connectionHandler.close(reason: reason, code: code)
             .map { () in
                 nil as Error?
             }
-            .recover { $0 }
+            .recover { error in
+                self.logger.error("Close message failed: \(error)")
+                return error
+            }
             .flatMap { result in
                 self.channel.close().map {
                     self.state.withLockedValue { $0 = .closed }
                     return (result, nil) as (Error?, Error?)
                 }
                 .recover { error in
+                    self.logger.error("Closing underlying NIO channel failed: \(error)")
                     if case ChannelError.alreadyClosed = error {
                         self.state.withLockedValue { $0 = .closed }
                         return (result, nil)
@@ -138,10 +175,15 @@ public final class AMQPConnection: Sendable {
 
     private static func boostrapChannel(
         use eventLoop: EventLoop,
-        from config: AMQPConnectionConfiguration
+        from config: AMQPConnectionConfiguration,
+        logger: Logger
     ) -> EventLoopFuture<AMQPConnectionHandler> {
         do {
             let bootstrap = try boostrapClient(use: eventLoop, from: config)
+
+            let host = config.server.host
+            let port = config.server.port
+            logger.info("Connecting to \(host):\(port)")
 
             return bootstrap
                 .channelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
@@ -149,9 +191,9 @@ public final class AMQPConnection: Sendable {
                 .connectTimeout(config.server.timeout)
                 .channelInitializer { channel in
                     channel.pipeline.addHandlers([
-                        ByteToMessageHandler(AMQPFrameDecoder()),
-                        MessageToByteHandler(AMQPFrameEncoder()),
-                        AMQPConnectionMultiplexHandler(eventLoop: eventLoop, config: config.server)
+                        ByteToMessageHandler(AMQPFrameDecoder(logger: logger)),
+                        MessageToByteHandler(AMQPFrameEncoder(logger: logger)),
+                        AMQPConnectionMultiplexHandler(eventLoop: eventLoop, config: config.server, logger: logger)
                     ])
                 }
                 .connect(host: config.server.host, port: config.server.port)

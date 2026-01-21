@@ -171,6 +171,18 @@ public struct Frame: PayloadDecodable, PayloadEncodable, Sendable {
         case confirm(Confirm)
         case tx(Tx)
 
+        public var identifier: String {
+            switch self {
+            case .connection(let c): return "connection.\(c.identifier)"
+            case .channel(let c): return "channel.\(c.identifier)"
+            case .exchange(let e): return "exchange.\(e.identifier)"
+            case .queue(let q): return "queue.\(q.identifier)"
+            case .basic(let b): return "basic.\(b.identifier)"
+            case .confirm(let c): return "confirm.\(c.identifier)"
+            case .tx(let t): return "tx.\(t.identifier)"
+            }
+        }
+
         public var kind: Kind {
             switch self {
             case .connection:
@@ -258,6 +270,34 @@ public struct Frame: PayloadDecodable, PayloadEncodable, Sendable {
             case blocked(reason: String)
             case unblocked
 
+            public var identifier: String {
+                switch self {
+                case .start:
+                    return "start"
+                case .startOk:
+                    return "start-ok"
+                case .secure:
+                    return "secure"
+                case .secureOk:
+                    return "secure-ok"
+                case .tune:
+                    return "tune"
+                case .tuneOk:
+                    return "tune-ok"
+                case .open:
+                    return "open"
+                case .openOk:
+                    return "open-ok"
+                case .close:
+                    return "close"
+                case .closeOk:
+                    return "close-ok"
+                case .blocked:
+                    return "blocked"
+                case .unblocked:
+                    return "unblocked"
+                }
+            }
 
             public var kind: Kind {
                 switch self {
@@ -528,6 +568,23 @@ public struct Frame: PayloadDecodable, PayloadEncodable, Sendable {
             case close(Close)
             case closeOk
 
+            public var identifier: String {
+                switch self {
+                case .open:
+                    return "open"
+                case .openOk:
+                    return "open-ok"
+                case .flow:
+                    return "flow"
+                case .flowOk:
+                    return "flow-ok"
+                case .close:
+                    return "close"
+                case .closeOk:
+                    return "close-ok"
+                }
+            }
+
             public var kind: Kind {
                 switch self {
                 case .open:
@@ -646,6 +703,27 @@ public struct Frame: PayloadDecodable, PayloadEncodable, Sendable {
             case bindOk
             case unbind(Unbind)
             case unbindOk
+
+            public var identifier: String {
+                switch self {
+                case .declare:
+                    return "declare"
+                case .declareOk:
+                    return "declare-ok"
+                case .delete:
+                    return "delete"
+                case .deleteOk:
+                    return "delete-ok"
+                case .bind:
+                    return "bind"
+                case .bindOk:
+                    return "bind-ok"
+                case .unbind:
+                    return "unbind"
+                case .unbindOk:
+                    return "unbind-ok"
+                }
+            }
 
             public var kind: Kind {
                 switch self {
@@ -958,6 +1036,31 @@ public struct Frame: PayloadDecodable, PayloadEncodable, Sendable {
             case deleteOk(messageCount: UInt32)
             case unbind(Unbind)
             case unbindOk
+
+            public var identifier: String {
+                switch self {
+                case .declare:
+                    return "declare"
+                case .declareOk:
+                    return "declare-ok"
+                case .bind:
+                    return "bind"
+                case .bindOk:
+                    return "bind-ok"
+                case .purge:
+                    return "purge"
+                case .purgeOk:
+                    return "purge-ok"
+                case .delete:
+                    return "delete"
+                case .deleteOk:
+                    return "delete-ok"
+                case .unbind:
+                    return "unbind"
+                case .unbindOk:
+                    return "unbind-ok"
+                }
+            }
 
             public var kind: Kind {
                 switch self {
@@ -1355,6 +1458,47 @@ public struct Frame: PayloadDecodable, PayloadEncodable, Sendable {
             case recover(requeue: Bool)
             case recoverOk
             case nack(Nack)
+
+            public var identifier: String {
+                switch self {
+                case .qos:
+                    return "qos"
+                case .qosOk:
+                    return "qos-ok"
+                case .consume:
+                    return "consume"
+                case .consumeOk:
+                    return "consume-ok"
+                case .cancel:
+                    return "cancel"
+                case .cancelOk:
+                    return "cancel-ok"
+                case .publish:
+                    return "publish"
+                case .return:
+                    return "return"
+                case .deliver:
+                    return "deliver"
+                case .get:
+                    return "get"
+                case .getOk:
+                    return "get-ok"
+                case .getEmpty:
+                    return "get-empty"
+                case .ack:
+                    return "ack"
+                case .reject:
+                    return "reject"
+                case .recoverAsync:
+                    return "recover-async"
+                case .recover:
+                    return "recover"
+                case .recoverOk:
+                    return "recover-ok"
+                case .nack:
+                    return "nack"
+                }
+            }
 
             public var kind: Kind {
                 switch self {
@@ -1866,6 +2010,15 @@ public struct Frame: PayloadDecodable, PayloadEncodable, Sendable {
             case select(noWait: Bool)
             case selectOk
 
+            public var identifier: String {
+                switch self {
+                case .select:
+                    return "select"
+                case .selectOk:
+                    return "select-ok"
+                }
+            }
+
             public var kind: Kind {
                 switch self {
                 case .select:
@@ -1915,6 +2068,23 @@ public struct Frame: PayloadDecodable, PayloadEncodable, Sendable {
             case commitOk
             case rollback
             case rollbackOk
+
+            public var identifier: String {
+                switch self {
+                case .select:
+                    return "select"
+                case .selectOk:
+                    return "select-ok"
+                case .commit:
+                    return "commit"
+                case .commitOk:
+                    return "commit-ok"
+                case .rollback:
+                    return "rollback"
+                case .rollbackOk:
+                    return "rollback-ok"
+                }
+            }
 
             public var kind: Kind {
                 switch self {

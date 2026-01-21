@@ -14,6 +14,7 @@
 import AMQPProtocol
 import Collections
 import NIOCore
+import Logging
 
 public enum AMQPOutbound {
     case frame(Frame)
@@ -49,6 +50,7 @@ internal final class AMQPConnectionMultiplexHandler: ChannelDuplexHandler {
         }
     }
 
+    private let logger: Logger
     private let eventLoop: EventLoop
     private var context: ChannelHandlerContext!
     private var channels: [Frame.ChannelID: ChannelState] = [:]
@@ -58,9 +60,10 @@ internal final class AMQPConnectionMultiplexHandler: ChannelDuplexHandler {
 
     private let config: AMQPConnectionConfiguration.Server
 
-    init(eventLoop: EventLoop, config: AMQPConnectionConfiguration.Server) {
+    init(eventLoop: EventLoop, config: AMQPConnectionConfiguration.Server, logger: Logger) {
         self.config = config
         self.eventLoop = eventLoop
+        self.logger = logger
     }
 
     func addChannelHandler(_ handler: AMQPChannelHandler, forId id: Frame.ChannelID) {
@@ -96,6 +99,13 @@ internal final class AMQPConnectionMultiplexHandler: ChannelDuplexHandler {
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
         let frame = unwrapInboundIn(data)
+
+        let logger = {
+            var l = self.logger
+            l[metadataKey: "channelId"] = "\(frame.channelID)"
+            return l
+        }()
+        
         guard let channel = channels[frame.channelID] else {
             // TODO: close channel with error
             assertionFailure("unexpected frame received")
@@ -104,6 +114,7 @@ internal final class AMQPConnectionMultiplexHandler: ChannelDuplexHandler {
 
         switch frame.payload {
         case let .method(method):
+            logger.trace("Handling \(method.identifier)")
             switch method {
             case let .connection(connection):
                 switch connection {
@@ -268,8 +279,10 @@ internal final class AMQPConnectionMultiplexHandler: ChannelDuplexHandler {
                 }
             }
         case let .header(header):
+            logger.trace("Handling header")
             channel.nextMessage?.setHeader(header)
         case let .body(body):
+            logger.trace("Handling body")
             // TODO: take down channel
             guard channel.nextMessage != nil else { return }
 
@@ -282,6 +295,7 @@ internal final class AMQPConnectionMultiplexHandler: ChannelDuplexHandler {
 
                 switch method {
                 case let .getOk(getOk):
+                    logger.trace("Completing basic.get-ok")
                     channel.fulfilNextPendingRequest(with: .channel(.message(.get(.init(
                         message: .init(
                             exchange: getOk.exchange,
@@ -294,6 +308,7 @@ internal final class AMQPConnectionMultiplexHandler: ChannelDuplexHandler {
                         messageCount: getOk.messageCount
                     )))))
                 case let .deliver(deliver):
+                    logger.trace("Completing basic.deliver")
                     channel.eventHandler?.receiveDelivery(
                         .init(
                             exchange: deliver.exchange,
@@ -306,6 +321,7 @@ internal final class AMQPConnectionMultiplexHandler: ChannelDuplexHandler {
                         for: deliver.consumerTag
                     )
                 case let .return(`return`):
+                    logger.trace("Completing basic.return")
                     channel.eventHandler?.receiveReturn(.init(
                         replyCode: `return`.replyCode,
                         replyText: `return`.replyText,
@@ -320,6 +336,7 @@ internal final class AMQPConnectionMultiplexHandler: ChannelDuplexHandler {
                 }
             }
         case .heartbeat:
+            logger.trace("Handling heartbeat")
             let heartbeat = Frame(channelID: frame.channelID, payload: .heartbeat)
             context.writeAndFlush(wrapOutboundOut(.frame(heartbeat)), promise: nil)
         }

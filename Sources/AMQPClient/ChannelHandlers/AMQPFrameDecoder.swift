@@ -13,28 +13,36 @@
 
 import NIOCore
 import AMQPProtocol
+import Logging
 
 public final class AMQPFrameDecoder: ByteToMessageDecoder  {
+    public init(logger: Logger) {
+        self.logger = logger
+    }
+    
     public typealias InboundOut = Frame
 
-    public func decode(context: ChannelHandlerContext, buffer: inout ByteBuffer) throws -> DecodingState {
-        let startReaderIndex = buffer.readerIndex
+    let logger: Logger
 
+    public func decode(context: ChannelHandlerContext, buffer: inout ByteBuffer) throws -> DecodingState {
         do {
-            let frame = try Frame.decode(from: &buffer)
+            // Don't update `buffer` until we're sure we've got all the data we need
+            var copy = buffer
+
+            let frame = try Frame.decode(from: &copy)
+            logger.trace("AMQPFrameDecoder.decode: \(frame)", metadata: ["channelId": .stringConvertible(frame.channelID)])
             context.fireChannelRead(wrapInboundOut(frame))
 
+            // Decoding succeeded, we can update `buffer` with the position we read to now.
+            buffer = copy
             return .continue
-        } catch let error as ProtocolError {
-            buffer.moveReaderIndex(to: startReaderIndex)
-
-            guard case .incomplete = error else {
+        } catch let error {
+            guard let error = error as? ProtocolError, case .incomplete = error else {
+                logger.error("Error during frame decoding: \(error)")
                 throw error
             }
 
             return .needMoreData
-        } catch {
-            preconditionFailure("Expected to only see `ProtocolError`s here.")
         }
     }
 
