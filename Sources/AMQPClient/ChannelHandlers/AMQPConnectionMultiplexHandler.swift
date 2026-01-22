@@ -153,6 +153,12 @@ internal final class AMQPConnectionMultiplexHandler: ChannelDuplexHandler {
                 case .openOk:
                     channel.fulfilNextPendingRequest(with: .connection(.connected(.init(channelMax: channelMax, frameMax: frameMax))))
                 case let .close(close):
+                    if close.replyCode > 299 {
+                        logger
+                            .error(
+                                "Connection exception on \(close.failingClassID).\(close.failingMethodID) \(close.replyCode): \(close.replyText)"
+                            )
+                    }
                     let closeOk = Frame(channelID: frame.channelID, payload: .method(.connection(.closeOk)))
                     context.writeAndFlush(wrapOutboundOut(.frame(closeOk)), promise: nil)
 
@@ -172,6 +178,12 @@ internal final class AMQPConnectionMultiplexHandler: ChannelDuplexHandler {
                 case .openOk:
                     channel.fulfilNextPendingRequest(with: .channel(.opened(frame.channelID)))
                 case let .close(close):
+                    if close.replyCode > 299 {
+                        logger
+                            .error(
+                                "Connection exception on \(close.classID).\(close.methodID) \(close.replyCode): \(close.replyText)"
+                            )
+                    }
                     channels.removeValue(forKey: frame.channelID)
                     channel.reportAsClosed(error: AMQPConnectionError.channelClosed(replyCode: close.replyCode, replyText: close.replyText))
 
